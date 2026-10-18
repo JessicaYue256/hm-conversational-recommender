@@ -1,0 +1,116 @@
+"""
+召回階段的兩項自動檢查。每次改召回源或 cust_ctx 的特徵之後都要重跑。
+
+    python recall_checks.py [日期]        預設 2020-09-09（驗證週）
+
+一、資料洩漏測試（point-in-time correctness）
+
+    同一個時鐘 t，用兩份資料各建一次 cand 與 cust_ctx：
+      A. 完整的交易表
+      B. 只留 t_dat < t 的交易表
+    兩次輸出必須逐列、逐欄完全相同。只要有差異，就代表某一步讀到了 t 以後的資料。
+
+    唯一的例外是「要幫誰做推薦」（eval_cus）：它本來就由 [t, t+7) 有沒有買東西決定，
+    所以 B 直接沿用 A 的名單 —— 那一步只決定對象，不碰任何候選內容。
+
+二、ALS 可重現性
+
+    同一份資料、同一個 seed 訓練兩次，候選 (顧客, 商品, 分數, 名次) 必須完全相同。
+    不同的話，分數的變動分不出是改善還是雜訊，所有 CV 的比較都失去意義。
+
+兩項都通過才印 PASS，否則以非零狀態結束。
+"""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+from pathlib import Path
+
+import dataset
+import recall
+
+
+def _snapshot(con, out: Path, tag: str) -> dict[str, Path]:
+    files = {}
+    for table in ("cand", "cust_ctx"):
+        f = out / f"{tag}_{table}.parquet"
+        con.execute(f"COPY {table} TO '{f}' (FORMAT PARQUET)")
+        files[table] = f
+    return files
+
+
+def _diff(a: Path, b: Path) -> tuple[int, int, int]:
+    """回傳 (A 列數, 只在 A 的列數, 只在 B 的列數)。所有欄位都參與比較。"""
+    con = dataset.raw_connect()
+    return con.execute(f"""
+        SELECT (SELECT count(*) FROM '{a}'),
+               (SELECT count(*) FROM (SELECT * FROM '{a}' EXCEPT ALL SELECT * FROM '{b}')),
+               (SELECT count(*) FROM (SELECT * FROM '{b}' EXCEPT ALL SELECT * FROM '{a}'))
+    """).fetchone()
+
+
+def leakage_test(t: str, test_end: str) -> bool:
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp)
+
+        full = dataset.connect()
+        recall.eval_customers(full, t, test_end)
+        audience = full.execute("SELECT customer_id FROM eval_cus").df()
+        recall.run_sources(full, t)
+        recall.customer_context(full, t)
+        recall.assemble(full)
+        a = _snapshot(full, out, "full")
+        del full
+
+        cut = dataset.connect()
+        tx = dataset.PARQUET_DIR / "transactions_train.parquet"
+        cut.execute(f"""
+            CREATE OR REPLACE VIEW tx AS
+            SELECT * FROM read_parquet('{tx}') WHERE t_dat < '{t}'
+        """)
+        cut.register("_audience", audience)
+        cut.execute("CREATE OR REPLACE TABLE eval_cus AS SELECT * FROM _audience")
+        recall.run_sources(cut, t)
+        recall.customer_context(cut, t)
+        recall.assemble(cut)
+        b = _snapshot(cut, out, "cut")
+
+        ok = True
+        for table in ("cand", "cust_ctx"):
+            n, only_a, only_b = _diff(a[table], b[table])
+            same = only_a == 0 and only_b == 0
+            ok &= same
+            print(f"  洩漏測試 {table:9s} {n:>11,} 列   只在完整版 {only_a:,}   "
+                  f"只在截斷版 {only_b:,}   {'相同' if same else '不同 ← 有洩漏'}")
+        return ok
+
+
+def als_reproducibility(t: str, test_end: str) -> bool:
+    with tempfile.TemporaryDirectory() as tmp:
+        files = []
+        for run in (1, 2):
+            con = dataset.connect()
+            recall.eval_customers(con, t, test_end)
+            recall.als(con, t)
+            f = Path(tmp) / f"als_{run}.parquet"
+            con.execute(f"COPY cand_als TO '{f}' (FORMAT PARQUET)")
+            files.append(f)
+        n, only_a, only_b = _diff(*files)
+        same = only_a == 0 and only_b == 0
+        print(f"  ALS 重現性      {n:>11,} 列   只在第一次 {only_a:,}   只在第二次 {only_b:,}   "
+              f"{'相同' if same else '不同'}")
+        return same
+
+
+def main() -> None:
+    t = sys.argv[1] if len(sys.argv) > 1 else dataset.VAL_START
+    test_end = dataset.pop_start_for(t, -7)
+    print(f"召回檢查，時鐘 t = {t}")
+    ok = leakage_test(t, test_end) & als_reproducibility(t, test_end)
+    print("PASS" if ok else "FAIL")
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

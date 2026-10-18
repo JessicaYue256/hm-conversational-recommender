@@ -5,15 +5,18 @@
 
 從 105,542 件商品裡，幫每位顧客挑出約 190 件「有機會」的，交給第二階段的排序模型
 （ranking.py，W6）決定最後推哪 12 件。四個召回源各建一張 cand_<名字> 表，
-欄位一律是 (customer_id, article_id)，最後由 build() 合成一張 cand。
+欄位是 (customer_id, article_id, score, rk)，最後由 build() 合成一張 cand，另建顧客脈絡表 cust_ctx。
 
     回購         他近 12 週買過什麼            repurchase()
     分群熱門     跟他同群的人最近在買什麼      segment_popular()   ← 主力，佔池子九成
     共購         跟他買過的東西常被一起買的    cooccurrence()
     ALS          口味相近的人在買什麼          als()
+    ALS 商品相似 跟他最近買的東西最像的        als_item2item()     ← CV 比較後不放進池子
     語意檢索     尚未實作（W8）
 
-分開建是為了看得出每一源的邊際貢獻 —— 加了一源撈中率沒動，那一源就不值得留。
+分開建是為了看得出每一源的邊際貢獻 —— 加了一源撈中率沒動，那一源就不值得留；
+分數與名次留著，是給排序模型當特徵。參數的選擇方法見 recall_cv.py（四個 validation
+folds 的 cross-validation）；改動召回源之後要跑 recall_checks.py（資料洩漏測試與 ALS 重現性）。
 
 每支函式都要給一個日期，意思是**把時鐘撥到哪一天**：那天以前的交易可以讀，那天
 （含）以後一律不讀。候選的定義本身綁著時間 —— 同一位顧客撥到 9/02 是 363 個候選、
@@ -37,7 +40,7 @@
 
 【結果是啥】
 
-驗證週（2020-09-09 ~ 09-15）實測。**保留週封存中**，只在 W5 收尾時量一次 —— 反覆看
+驗證週（2020-09-09 ~ 09-15）實測。**保留週是 test set，封存到整個系統（召回 + 排序）完成後才評估一次** —— 反覆看
 它，後續的判斷就會被它影響（共識 §1）。
 
     每人候選數    193.0 件
@@ -128,7 +131,7 @@ import dataset
 #
 # **三、窗口類的參數要兩折**（驗證週 + 緊貼它前面的 09-02 ~ 09-08，看平均）。只在一週
 # 上挑最大值會挑到手氣，實例見 SEGMENT_DAYS。第二折必須相鄰：隔太遠連目錄都換過了，
-# 分不出是雜訊還是市場真的變了。第二折不是保留週，保留週繼續封存。
+# 分不出是雜訊還是市場真的變了。第二折不是保留週，保留週（test set）繼續封存。
 #
 # 三條合起來的意思是：**名額一挪，整套設定就變，手上的表全部作廢**，所以流程是迴圈
 # （掃 → 比 → 挪 → 重掃），下面那三輪就是跑了三次。實例：共購窗口 12 → 4 週之後，
@@ -379,6 +382,10 @@ COOC_TOP_N = 5
 ALS_WEEKS = 6
 ALS_FACTORS = 64
 ALS_TOP_N = 25
+# 以下三個從初版就沒調過（implicit 的預設正則化，BM25 用常見設定），recall_cv.py 已掃描確認。
+ALS_REGULARIZATION = 0.01
+ALS_BM25_K1 = 100
+ALS_BM25_B = 0.8
 
 
 def eval_customers(con: duckdb.DuckDBPyConnection, test_start: str, test_end: str) -> int:
@@ -418,24 +425,43 @@ def repurchase(con: duckdb.DuckDBPyConnection, train_end: str,
     各種顏色）。**預設關閉**，理由見上面 EXPAND_COLOURS 的註解。
 
     只讀 train_end 以前的交易。往後看一天都是拿答案當特徵。
+
+    輸出 (customer_id, article_id, score, rk)，排序模型要用（欄位說明見 build()）：
+      score  窗口內買過幾次（expand_colours 時是「同款」買過幾次）
+      rk     依最後一次購買由近到遠；同一天再依次數；expand_colours 時實際買過的
+             那個顏色排在同款其他顏色前面
     """
     start = dataset.pop_start_for(train_end, weeks * 7)
-    source = (
-        """SELECT DISTINCT t.customer_id, a2.article_id
-           FROM tx t
-           JOIN eval_cus USING (customer_id)
-           JOIN art_c a1 ON a1.article_id = t.article_id
-           JOIN art_c a2 ON a2.product_code = a1.product_code"""
-        if expand_colours else
-        """SELECT DISTINCT t.customer_id, t.article_id
-           FROM tx t
-           JOIN eval_cus USING (customer_id)"""
-    )
-    con.execute(f"""
-        CREATE OR REPLACE TABLE cand_repurchase AS
-        {source}
+    bought = f"""
+        SELECT t.customer_id, t.article_id, count(*) AS n, max(t.t_dat) AS last_d
+        FROM tx t JOIN eval_cus USING (customer_id)
         WHERE t.t_dat >= '{start}' AND t.t_dat < '{train_end}'
-    """)
+        GROUP BY 1, 2
+    """
+    if expand_colours:
+        body = f"""
+            WITH bought AS ({bought}),
+            by_code AS (
+                SELECT b.customer_id, a.product_code, sum(b.n) AS n, max(b.last_d) AS last_d
+                FROM bought b JOIN art_c a USING (article_id) GROUP BY 1, 2
+            )
+            SELECT c.customer_id, a2.article_id, c.n::DOUBLE AS score,
+                   row_number() OVER (PARTITION BY c.customer_id
+                                      ORDER BY c.last_d DESC, b.article_id IS NULL,
+                                               c.n DESC, a2.article_id)::INTEGER AS rk
+            FROM by_code c
+            JOIN art_c a2 USING (product_code)
+            LEFT JOIN bought b ON b.customer_id = c.customer_id
+                              AND b.article_id = a2.article_id
+        """
+    else:
+        body = f"""
+            SELECT customer_id, article_id, n::DOUBLE AS score,
+                   row_number() OVER (PARTITION BY customer_id
+                                      ORDER BY last_d DESC, n DESC, article_id)::INTEGER AS rk
+            FROM ({bought})
+        """
+    con.execute(f"CREATE OR REPLACE TABLE cand_repurchase AS {body}")
     return con.execute("SELECT count(*) FROM cand_repurchase").fetchone()[0]
 
 
@@ -522,16 +548,16 @@ def segment_popular(con: duckdb.DuckDBPyConnection, train_end: str,
             cols = ", ".join(keys)
             picked = ", ".join("s.%s" % c for c in keys)
             rungs.append(
-                "r%d AS (SELECT %s, article_id, row_number() OVER ("
-                "PARTITION BY %s ORDER BY n DESC, article_id) AS rk FROM ("
+                "r%d AS (SELECT %s, article_id, n, n / sum(n) OVER (PARTITION BY %s) AS share, "
+                "row_number() OVER (PARTITION BY %s ORDER BY n DESC, article_id) AS rk FROM ("
                 "SELECT %s, t.article_id, count(*) AS n FROM tx t "
                 "JOIN seg s USING (customer_id) "
                 "WHERE t.t_dat >= '%s' AND t.t_dat < '%s' GROUP BY ALL))"
-                % (n, cols, cols, picked, start, train_end)
+                % (n, cols, cols, cols, picked, start, train_end)
             )
         else:
             rungs.append(
-                "r%d AS (SELECT article_id, row_number() OVER ("
+                "r%d AS (SELECT article_id, n, n / sum(n) OVER () AS share, row_number() OVER ("
                 "ORDER BY n DESC, article_id) AS rk FROM ("
                 "SELECT article_id, count(*) AS n FROM tx "
                 "WHERE t_dat >= '%s' AND t_dat < '%s' GROUP BY 1))"
@@ -551,27 +577,39 @@ def segment_popular(con: duckdb.DuckDBPyConnection, train_end: str,
     for n, keys in enumerate(ladder):
         on = " AND ".join("r.%s = w.%s" % (c, c) for c in keys) if keys else "TRUE"
         picks.append(
-            "SELECT w.customer_id, r.article_id FROM who w JOIN r%d r ON %s "
+            "SELECT w.customer_id, r.article_id, r.n::DOUBLE AS score, r.share, "
+            "r.rk::INTEGER AS rk FROM who w JOIN r%d r ON %s "
             "WHERE w.tier = %d AND r.rk <= %d" % (n, on, n, top_n)
         )
 
+    # 每位顧客用的是第幾階，另存一張 seg_tier：排序模型要知道「這份榜有多細」，
+    # customer_context() 會讀它。
+    con.execute("""
+        CREATE OR REPLACE TABLE seg_tier AS
+        SELECT e.customer_id, %s AS tier
+        FROM eval_cus e JOIN seg s USING (customer_id)
+    """ % tier)
+
+    # 每位顧客只落在一階，所以 (顧客, 商品) 不會重複，不需要 DISTINCT。
+    # score 是該分群窗口內的銷量，share 是它佔該分群窗口總銷量的比例 ——
+    # 不同週、不同分群的銷量尺度差很多，share 才可以互相比。
     con.execute("""
         CREATE OR REPLACE TABLE cand_segment AS
         WITH %s,
         who AS (
-            SELECT e.customer_id, %s, %s AS tier
-            FROM eval_cus e JOIN seg s USING (customer_id)
+            SELECT t.customer_id, %s, t.tier
+            FROM seg_tier t JOIN seg s USING (customer_id)
         )
-        SELECT DISTINCT customer_id, article_id FROM (%s)
+        %s
     """ % (", ".join(rungs),
            ", ".join("s.%s" % c for c in SEGMENT_UNKNOWN),
-           tier,
            " UNION ALL ".join(picks)))
     return con.execute("SELECT count(*) FROM cand_segment").fetchone()[0]
 
 
 def cooccurrence(con: duckdb.DuckDBPyConnection, train_end: str,
-                 top_n: int = COOC_TOP_N, weeks: int = COOC_WEEKS) -> int:
+                 top_n: int = COOC_TOP_N, weeks: int = COOC_WEEKS,
+                 basket_days: int = 1) -> int:
     """建 cand_cooc：顧客買過的每件商品，帶出最常跟它一起被買的 top_n 件。
 
     「一起被買」的定義是**同一位顧客、同一天**算一籃。用同籃而不是「這個人買過的
@@ -593,6 +631,12 @@ def cooccurrence(con: duckdb.DuckDBPyConnection, train_end: str,
     # 先算商品對商品的共購次數。雙向存（i→j 和 j→i 各一列），查表時才不用管方向。
     # 時鐘撥到驗證週、近 4 週是 309 萬列（近 12 週時是 1,131 萬 —— 這個數字跟著
     # 時鐘和窗口走）；先用 sum(n*(n-1)/2) 估過才建，沒有盲目展開。
+    #
+    # basket_days 是「一籃」的定義：1 是同一天（預設，與原始定義相同），
+    # N > 1 是同一位顧客 N 天內買的東西都算一起買。這是 CV 要比較的設計選擇之一。
+    pair_on = ("USING (customer_id, t_dat)" if basket_days == 1 else
+               f"ON a.customer_id = b.customer_id "
+               f"AND abs(date_diff('day', a.t_dat, b.t_dat)) < {int(basket_days)}")
     con.execute(f"""
         CREATE OR REPLACE TABLE cooc AS
         WITH basket AS (
@@ -600,48 +644,48 @@ def cooccurrence(con: duckdb.DuckDBPyConnection, train_end: str,
             WHERE t_dat >= '{start}' AND t_dat < '{train_end}'
         )
         SELECT a.article_id AS i, b.article_id AS j, count(*) AS n
-        FROM basket a JOIN basket b USING (customer_id, t_dat)
+        FROM basket a JOIN basket b {pair_on}
         WHERE a.article_id <> b.article_id
         GROUP BY 1, 2
     """)
 
     # 每件商品只留最強的 top_n 個夥伴。不留的話平均每件有 109 個夥伴（驗證週、
     # 近 4 週），候選池會炸。
+    #
+    # score 是這件候選跟他窗口內買過的各件商品的共購次數總和 —— 被他好幾件買過的
+    # 東西同時指到，比只被一件指到更強。他自己的購買先去重，同一件買兩次不重複加分。
     con.execute(f"""
         CREATE OR REPLACE TABLE cand_cooc AS
         WITH top AS (
-            SELECT i, j FROM (
-                SELECT i, j, row_number() OVER (PARTITION BY i ORDER BY n DESC, j) AS rk
+            SELECT i, j, n, rk FROM (
+                SELECT i, j, n, row_number() OVER (PARTITION BY i ORDER BY n DESC, j) AS rk
                 FROM cooc
             ) WHERE rk <= {top_n}
+        ),
+        mine AS (
+            SELECT DISTINCT t.customer_id, t.article_id
+            FROM tx t JOIN eval_cus USING (customer_id)
+            WHERE t.t_dat >= '{start}' AND t.t_dat < '{train_end}'
         )
-        SELECT DISTINCT t.customer_id, top.j AS article_id
-        FROM tx t
-        JOIN eval_cus USING (customer_id)
-        JOIN top ON top.i = t.article_id
-        WHERE t.t_dat >= '{start}' AND t.t_dat < '{train_end}'
+        SELECT m.customer_id, top.j AS article_id, sum(top.n)::DOUBLE AS score,
+               row_number() OVER (PARTITION BY m.customer_id
+                                  ORDER BY sum(top.n) DESC, top.j)::INTEGER AS rk,
+               -- 這件最早在第幾個夥伴名次進來。top_n 是「每件商品留幾個夥伴」，
+               -- 所以 partner_rk <= top_n 就等於用較小的 top_n 重算 —— recall_cv.py
+               -- 靠它一次算好、之後任意截斷，不必每個 top_n 重跑一次。
+               min(top.rk)::INTEGER AS partner_rk
+        FROM mine m JOIN top ON top.i = m.article_id
+        GROUP BY 1, 2
     """)
     return con.execute("SELECT count(*) FROM cand_cooc").fetchone()[0]
 
 
-def als(con: duckdb.DuckDBPyConnection, train_end: str, top_n: int = ALS_TOP_N,
-        weeks: int = ALS_WEEKS, factors: int = ALS_FACTORS, seed: int = 42) -> int:
-    """建 cand_als：用矩陣分解找出「口味相近的人在買什麼」，每人取 top_n 件。
+def _fit_als(con: duckdb.DuckDBPyConnection, train_end: str, weeks: int = ALS_WEEKS,
+             factors: int = ALS_FACTORS, regularization: float = ALS_REGULARIZATION,
+             bm25_k1: float = ALS_BM25_K1, bm25_b: float = ALS_BM25_B, seed: int = 42):
+    """建 als_ix（字串 ID ↔ 連號整數）並訓練 ALS，回傳 (model, 加權後的矩陣)。
 
-    它從「誰買過什麼」這張稀疏表裡自己學出隱藏的口味維度，把每位顧客和每件商品都
-    壓成一個 64 維向量，兩個向量相乘就是預測分數。
-
-    只有隱性回饋：資料裡只有「買了」，沒有「不喜歡」。沒買過不等於不喜歡，可能只是
-    沒看過 —— 這就是 implicit 這個套件名字的由來，它的損失函數是為這種資料設計的，
-    不能拿評分預測那一套來套。
-
-    共識 §2 允許推薦顧客已買過的商品，所以 filter_already_liked_items=False。
-
-    seed 一定要固定。ALS 的因子是隨機初始化的，不固定的話同一份資料每次跑出不同的
-    候選池，你會分不出分數變動是模型改善還是雜訊（共識 §4）。
-
-    記憶體：只把整數索引拉進 Python，字串 ID 留在 DuckDB 最後再 join 回來。
-    近 6 週的稀疏矩陣約 11 MB（149 萬個非零值，每個 8 bytes）。
+    als() 與 als_item2item() 共用這一支：同一份資料、同一組超參數只訓練一次。
     """
     try:
         import numpy as np
@@ -656,7 +700,7 @@ def als(con: duckdb.DuckDBPyConnection, train_end: str, top_n: int = ALS_TOP_N,
     start = dataset.pop_start_for(train_end, weeks * 7)
 
     # 先在 SQL 裡把字串 ID 換成連號整數 —— 稀疏矩陣只吃得下整數，
-    # 而且 64 字元的 customer_id 拉 350 萬筆進 Python 太浪費。
+    # 而且 64 字元的 customer_id 拉上百萬筆進 Python 太浪費。
     con.execute(f"""
         CREATE OR REPLACE TABLE als_ix AS
         WITH pair AS (
@@ -681,53 +725,298 @@ def als(con: duckdb.DuckDBPyConnection, train_end: str, top_n: int = ALS_TOP_N,
 
     # BM25 加權。不加權的話，買很多的人和熱門商品會主導整個矩陣，
     # 學出來的因子等於在記熱銷榜 —— 而那件事分群熱門已經做了，重疊會更嚴重。
-    # 驗證週實測：不加權單獨 2.6%，加了 3.8%。
-    mat = bm25_weight(mat, K1=100, B=0.8).tocsr()
+    mat = bm25_weight(mat, K1=bm25_k1, B=bm25_b).tocsr()
 
-    model = AlternatingLeastSquares(factors=factors, random_state=seed)
+    model = AlternatingLeastSquares(factors=factors, regularization=regularization,
+                                    random_state=seed)
     model.fit(mat, show_progress=False)
+    return model, mat
 
-    # 只對要評估的顧客做推薦。他們之中有人在這段窗口沒有互動（新客），
-    # ALS 給不出東西，那些人靠其他源補。
-    users = con.execute("""
-        SELECT DISTINCT i.ui FROM als_ix i JOIN eval_cus e USING (customer_id) ORDER BY 1
-    """).df()["ui"].to_numpy()
-    ids, _ = model.recommend(users, mat[users], N=top_n, filter_already_liked_items=False)
 
-    rec = pd.DataFrame({
-        "ui": np.repeat(users, ids.shape[1]).astype("int32"),
-        "ai": ids.reshape(-1).astype("int32"),
-    })
-    con.register("als_rec", rec)
-    con.execute("""
-        CREATE OR REPLACE TABLE cand_als AS
-        SELECT DISTINCT u.customer_id, a.article_id
-        FROM als_rec r
+def _ix_to_cand(con: duckdb.DuckDBPyConnection, table: str, rec: "pd.DataFrame") -> None:
+    """把 (ui, ai, score, rk) 的整數結果接回字串 ID，建成 table。"""
+    con.register("_rec", rec)
+    con.execute(f"""
+        CREATE OR REPLACE TABLE {table} AS
+        SELECT u.customer_id, a.article_id, r.score, r.rk
+        FROM _rec r
         JOIN (SELECT DISTINCT customer_id, ui FROM als_ix) u USING (ui)
         JOIN (SELECT DISTINCT article_id, ai FROM als_ix) a USING (ai)
     """)
-    con.unregister("als_rec")
+    con.unregister("_rec")
+
+
+def als(con: duckdb.DuckDBPyConnection, train_end: str, top_n: int = ALS_TOP_N,
+        weeks: int = ALS_WEEKS, factors: int = ALS_FACTORS,
+        regularization: float = ALS_REGULARIZATION, bm25_k1: float = ALS_BM25_K1,
+        bm25_b: float = ALS_BM25_B, seed: int = 42, fitted=None) -> int:
+    """建 cand_als：用矩陣分解找出「口味相近的人在買什麼」，每人取 top_n 件。
+
+    它從「誰買過什麼」這張稀疏表裡自己學出隱藏的口味維度，把每位顧客和每件商品都
+    壓成一個 64 維向量，兩個向量相乘就是預測分數。
+
+    只有隱性回饋：資料裡只有「買了」，沒有「不喜歡」。沒買過不等於不喜歡，可能只是
+    沒看過 —— 這就是 implicit 這個套件名字的由來，它的損失函數是為這種資料設計的，
+    不能拿評分預測那一套來套。
+
+    共識 §2 允許推薦顧客已買過的商品，所以 filter_already_liked_items=False。
+
+    seed 一定要固定。ALS 的因子是隨機初始化的，不固定的話同一份資料每次跑出不同的
+    候選池，你會分不出分數變動是模型改善還是雜訊（共識 §4）。
+
+    記憶體：只把整數索引拉進 Python，字串 ID 留在 DuckDB 最後再 join 回來。
+    近 6 週的稀疏矩陣約 11 MB（149 萬個非零值，每個 8 bytes）。
+    """
+    import numpy as np
+
+    model, mat = fitted or _fit_als(con, train_end, weeks, factors, regularization,
+                                    bm25_k1, bm25_b, seed)
+
+    # 只對要評估的顧客做推薦。他們之中有人在這段窗口沒有互動，ALS 給不出東西，
+    # 那些人靠其他源補（customer_context() 的 elig_als 記錄誰有、誰沒有）。
+    users = con.execute("""
+        SELECT DISTINCT i.ui FROM als_ix i JOIN eval_cus e USING (customer_id) ORDER BY 1
+    """).df()["ui"].to_numpy()
+    ids, scores = model.recommend(users, mat[users], N=top_n,
+                                  filter_already_liked_items=False)
+
+    # recommend() 每一列已照分數由高到低排好，名次就是欄位位置 + 1。
+    _ix_to_cand(con, "cand_als", pd.DataFrame({
+        "ui": np.repeat(users, ids.shape[1]).astype("int32"),
+        "ai": ids.reshape(-1).astype("int32"),
+        "score": scores.reshape(-1).astype("float64"),
+        "rk": np.tile(np.arange(1, ids.shape[1] + 1), len(users)).astype("int32"),
+    }))
     return con.execute("SELECT count(*) FROM cand_als").fetchone()[0]
 
 
-# 每一源在最終候選池裡對應的欄位名。加新的一源就在這裡多一行，build() 不用改。
+def als_item2item(con: duckdb.DuckDBPyConnection, train_end: str,
+                  top_n: int = ALS_TOP_N, n_recent: int = 10, per_item: int = 20,
+                  weeks: int = ALS_WEEKS, factors: int = ALS_FACTORS,
+                  regularization: float = ALS_REGULARIZATION, bm25_k1: float = ALS_BM25_K1,
+                  bm25_b: float = ALS_BM25_B, seed: int = 42, fitted=None) -> int:
+    """建 cand_als_i2i：ALS 的第二種用法 —— 用商品隱因子找「跟他最近買的東西最像的商品」。
+
+    提案 §2.2.2 要求兩種用法都實作並比較（W5 驗收標準）。als() 是第一種
+    （顧客向量對全商品打分）；這一支是第二種：
+      1. 取他在 ALS 窗口內最近買的 n_recent 件
+      2. 每件用商品向量的 cosine 找最像的 per_item 件（不含自己）
+      3. 同一件候選被多件指到時，相似度加總當 score；每人取前 top_n 名
+
+    跟 als() 用同一個訓練好的模型（fitted），差別只在「怎麼用向量」。
+    """
+    import numpy as np
+
+    model, _ = fitted or _fit_als(con, train_end, weeks, factors, regularization,
+                                  bm25_k1, bm25_b, seed)
+    start = dataset.pop_start_for(train_end, weeks * 7)
+    recent = con.execute(f"""
+        SELECT ui, ai FROM (
+            SELECT i.ui, i.ai, row_number() OVER (PARTITION BY i.ui
+                                                  ORDER BY max(t.t_dat) DESC, i.ai) AS k
+            FROM tx t JOIN als_ix i USING (customer_id, article_id)
+            JOIN eval_cus USING (customer_id)
+            WHERE t.t_dat >= '{start}' AND t.t_dat < '{train_end}'
+            GROUP BY 1, 2
+        ) WHERE k <= {int(n_recent)}
+    """).df()
+    items = np.unique(recent["ai"].to_numpy())
+    sim_ids, sim = model.similar_items(items, N=per_item + 1)
+    pairs = pd.DataFrame({
+        "ai": np.repeat(items, sim_ids.shape[1]).astype("int32"),
+        "aj": sim_ids.reshape(-1).astype("int32"),
+        "s": sim.reshape(-1).astype("float64"),
+    })
+    pairs = pairs[pairs["ai"] != pairs["aj"]]
+    con.register("_recent", recent)
+    con.register("_pairs", pairs)
+    rec = con.execute(f"""
+        SELECT ui, ai, score, rk FROM (
+            SELECT r.ui, p.aj AS ai, sum(p.s) AS score,
+                   row_number() OVER (PARTITION BY r.ui ORDER BY sum(p.s) DESC, p.aj) AS rk
+            FROM _recent r JOIN _pairs p ON p.ai = r.ai
+            GROUP BY 1, 2
+        ) WHERE rk <= {int(top_n)}
+    """).df()
+    con.unregister("_recent")
+    con.unregister("_pairs")
+    rec["rk"] = rec["rk"].astype("int32")
+    _ix_to_cand(con, "cand_als_i2i", rec)
+    return con.execute("SELECT count(*) FROM cand_als_i2i").fetchone()[0]
+
+
+# 每一源的表名 → 在最終候選池裡的欄位前綴。加新的一源就在這裡多一行，build() 不用改。
 SOURCES = {
-    "cand_repurchase": "from_repurchase",
-    "cand_segment": "from_segment",
-    "cand_cooc": "from_cooc",
-    "cand_als": "from_als",
+    "cand_repurchase": "repurchase",
+    "cand_segment": "segment",
+    "cand_cooc": "cooc",
+    "cand_als": "als",
+}
+
+# 除了 score / rank 之外，某些源多帶的欄位（會變成 <前綴>_<欄位>）。
+SOURCE_EXTRA = {"segment": ["share"]}
+
+# build() 用的全部參數，集中一處。存檔時整份寫進 Parquet 的 metadata，
+# 事後才追得回「這份候選池是用哪一組參數算的」。recall_cv.py 也從這裡起跑。
+DEFAULT_CONFIG = {
+    "repurchase_weeks": REPURCHASE_WEEKS,
+    "expand_colours": EXPAND_COLOURS,
+    "segment_top_n": SEGMENT_TOP_N,
+    "segment_days": SEGMENT_DAYS,
+    "cooc_weeks": COOC_WEEKS,
+    "cooc_top_n": COOC_TOP_N,
+    "cooc_basket_days": 1,
+    "als_weeks": ALS_WEEKS,
+    "als_top_n": ALS_TOP_N,
+    "als_factors": ALS_FACTORS,
+    "als_regularization": ALS_REGULARIZATION,
+    "als_bm25_k1": ALS_BM25_K1,
+    "als_bm25_b": ALS_BM25_B,
 }
 
 
+def run_sources(con: duckdb.DuckDBPyConnection, train_end: str, cfg: dict | None = None) -> None:
+    """依 cfg 建出四張 cand_<源> 表。呼叫前 eval_cus 要先存在。"""
+    c = {**DEFAULT_CONFIG, **(cfg or {})}
+    repurchase(con, train_end, weeks=c["repurchase_weeks"], expand_colours=c["expand_colours"])
+    segment_popular(con, train_end, top_n=c["segment_top_n"], days=c["segment_days"])
+    cooccurrence(con, train_end, top_n=c["cooc_top_n"], weeks=c["cooc_weeks"],
+                 basket_days=c["cooc_basket_days"])
+    als(con, train_end, top_n=c["als_top_n"], weeks=c["als_weeks"], factors=c["als_factors"],
+        regularization=c["als_regularization"], bm25_k1=c["als_bm25_k1"],
+        bm25_b=c["als_bm25_b"])
+
+
+def customer_context(con: duckdb.DuckDBPyConnection, train_end: str,
+                     cfg: dict | None = None) -> int:
+    """建 cust_ctx：每位評估對象一列，記錄「哪些源對他適用」與購買的近期程度。
+
+    為什麼需要：各源的回看窗口不同（回購 12 週、ALS 6 週、共購 4 週），所以候選池裡
+    from_cooc = 0 有兩種意思 —— 共購算了但沒選中這件，或者他近 4 週沒買東西、共購
+    根本沒有輸入。兩者對排序模型的意義完全不同，只看旗標分不出來。這張表把
+    「適用與否」明確記下來（eligibility），排序模型才能區分。
+
+      elig_repurchase / elig_cooc / elig_als   該源的窗口內他有沒有購買（ALS 看他在不在
+                                               訓練矩陣裡）
+      segment_tier                             分群熱門用的是降級鏈第幾階（0 最細）
+      days_since_last                          train_end 前最後一次購買距今幾天；沒買過 NULL
+      n_tx_12w / n_tx_all                      近 12 週 / 全部歷史的交易筆數
+      recency_stratum                          分層報告用：≤4w / 4-12w / lapsed / cold_start
+
+    呼叫前 eval_cus、seg_tier（segment_popular 建的）、als_ix（ALS 建的）要先存在。
+    只讀 train_end 以前的交易。
+    """
+    c = {**DEFAULT_CONFIG, **(cfg or {})}
+    d = lambda days: dataset.pop_start_for(train_end, days)
+    con.execute(f"""
+        CREATE OR REPLACE TABLE cust_ctx AS
+        WITH h AS (
+            SELECT customer_id,
+                   max(t_dat) AS last_d,
+                   count(*) AS n_tx_all,
+                   count(*) FILTER (WHERE t_dat >= '{d(84)}') AS n_tx_12w,
+                   bool_or(t_dat >= '{d(c["repurchase_weeks"] * 7)}') AS elig_repurchase,
+                   bool_or(t_dat >= '{d(c["cooc_weeks"] * 7)}') AS elig_cooc
+            FROM tx JOIN eval_cus USING (customer_id)
+            WHERE t_dat < '{train_end}'
+            GROUP BY 1
+        )
+        SELECT e.customer_id,
+               coalesce(h.elig_repurchase, FALSE) AS elig_repurchase,
+               coalesce(h.elig_cooc, FALSE) AS elig_cooc,
+               a.customer_id IS NOT NULL AS elig_als,
+               st.tier AS segment_tier,
+               date_diff('day', h.last_d, DATE '{train_end}') AS days_since_last,
+               coalesce(h.n_tx_12w, 0) AS n_tx_12w,
+               coalesce(h.n_tx_all, 0) AS n_tx_all,
+               CASE WHEN h.last_d IS NULL THEN 'cold_start'
+                    WHEN h.last_d < DATE '{d(84)}' THEN 'lapsed'
+                    WHEN h.last_d < DATE '{d(28)}' THEN '4-12w'
+                    ELSE '<=4w' END AS recency_stratum
+        FROM eval_cus e
+        LEFT JOIN h USING (customer_id)
+        LEFT JOIN (SELECT DISTINCT customer_id FROM als_ix) a USING (customer_id)
+        LEFT JOIN seg_tier st USING (customer_id)
+    """)
+    return con.execute("SELECT count(*) FROM cust_ctx").fetchone()[0]
+
+
+def assemble(con: duckdb.DuckDBPyConnection, sources: dict | None = None) -> int:
+    """把各源的 cand_<源> 併成一張 cand。欄位說明見 build()。"""
+    sources = sources or SOURCES
+    names = list(sources.values())
+    extra = {n: SOURCE_EXTRA.get(n, []) for n in names}
+
+    def cols_for(own: str) -> str:
+        out = []
+        for n in names:
+            mine = n == own
+            out += [f"{'score' if mine else 'NULL::DOUBLE'} AS {n}_score",
+                    f"{'rk' if mine else 'NULL::INTEGER'} AS {n}_rank",
+                    # 名次除以「這一源給他幾件」：不同源、不同人的清單長度不同，
+                    # 百分位才可以互相比。
+                    (f"rk / count(*) OVER (PARTITION BY customer_id)" if mine
+                     else "NULL::DOUBLE") + f" AS {n}_rank_pct"]
+            out += [f"{x if mine else 'NULL::DOUBLE'} AS {n}_{x}" for x in extra[n]]
+        return ", ".join(out)
+
+    parts = [f"SELECT customer_id, article_id, {cols_for(own)} FROM {table}"
+             for table, own in sources.items()]
+    flags = [f"(max({n}_rank) IS NOT NULL)::TINYINT" for n in names]
+    aggs = []
+    for n in names:
+        aggs += [f"max({n}_score) AS {n}_score", f"max({n}_rank) AS {n}_rank",
+                 f"max({n}_rank_pct) AS {n}_rank_pct"]
+        aggs += [f"max({n}_{x}) AS {n}_{x}" for x in extra[n]]
+    # 每一源的表裡 (顧客, 商品) 不重複，所以 max() 只是挑出唯一那個非 NULL 值。
+    # 內層用 UNION ALL：外層反正要 GROUP BY，UNION 會多做一次無用的去重。
+    con.execute(f"""
+        CREATE OR REPLACE TABLE cand AS
+        SELECT customer_id, article_id,
+               {", ".join(f"{f} AS from_{n}" for f, n in zip(flags, names))},
+               ({" + ".join(flags)})::TINYINT AS n_sources,
+               {", ".join(aggs)}
+        FROM ({" UNION ALL ".join(parts)})
+        GROUP BY 1, 2
+    """)
+    return con.execute("SELECT count(*) FROM cand").fetchone()[0]
+
+
+def _config_tag(cfg: dict) -> tuple[str, str]:
+    """回傳 (完整 JSON, 8 碼短 hash)。JSON 會寫進檔案 metadata，hash 放進檔名。"""
+    import hashlib
+    import json
+    js = json.dumps(cfg, sort_keys=True)
+    return js, hashlib.sha1(js.encode()).hexdigest()[:8]
+
+
+def _git_commit() -> str:
+    import subprocess
+    try:
+        sha = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=dataset.HERE,
+                             capture_output=True, text=True, check=True).stdout.strip()
+        dirty = subprocess.run(["git", "status", "--porcelain"], cwd=dataset.HERE,
+                               capture_output=True, text=True).stdout.strip()
+        return sha + ("-dirty" if dirty else "")
+    except Exception:
+        return "unknown"
+
+
 def build(con: duckdb.DuckDBPyConnection, test_start: str, test_end: str,
-          save: bool = False) -> int:
+          save: bool = False, cfg: dict | None = None) -> int:
     """跑完所有召回源，合成最終候選池 cand。這是這個檔案的成品。
 
-    cand 一列一個 (顧客, 商品)，每一源各一個 0/1 欄位標記它有沒有撈到這件：
+    cand 一列一個 (顧客, 商品)。每一源 <源> ∈ {repurchase, segment, cooc, als} 有：
 
-        customer_id  article_id  from_repurchase from_segment from_cooc from_als
-          顧客A      0751471001         1             0          0        0
-          顧客A      0918890002         0             1          0        1
+        from_<源>        0/1，這一源有沒有撈到這件
+        <源>_score       這一源的原始分數（回購：買過幾次；分群：窗口銷量；
+                         共購：共購次數總和；ALS：模型分數）。沒撈到是 NULL
+        <源>_rank        這一源在這位顧客身上的名次（1 最好）。沒撈到是 NULL
+        <源>_rank_pct    名次 ÷ 這一源給他的件數，跨源、跨人可比
+
+    另外 segment_share（銷量佔該分群窗口總銷量的比例，跨週可比）與 n_sources。
+    沒撈到一律 NULL 而不是 0：0 分和「這一源沒選中」是兩回事，LightGBM 會把 NULL
+    當獨立的一支來分。「這一源對他根本不適用」則記在 cust_ctx（見 customer_context()）。
 
     同一件被多源撈到不是重複，是訊號 —— 好幾個不同的理由都指向它。所以這裡不能只做
     UNION 去重，要把來源留下來：排序模型會拿它當特徵（提案 §2.2.2 的交互特徵）。
@@ -743,35 +1032,30 @@ def build(con: duckdb.DuckDBPyConnection, test_start: str, test_end: str,
 
         recall.build(con, "2020-09-09", "2020-09-16")   # 撥到 9/09，考 9/09 那一週
 
-    save=True 會把 cand 寫成 data/candidates/cand_<test_start>.parquet。為什麼要存檔：
-    W6 要用好幾個週次的候選池訓練，而**記憶體裡的東西沒有身分** —— 今天用 top_n=50 算
-    一份、明天用 100 算一份，事後分不出模型 A 是拿哪一份訓練的。預設不存，因為量撈中率
-    一天要跑好幾次，每次都寫 176 MB 沒意義。
+    cfg 覆蓋 DEFAULT_CONFIG 裡的任何參數，沒給的用預設值。
+
+    save=True 會把 cand 與 cust_ctx 寫成
+    data/candidates/cand_<test_start>_<cfg hash>.parquet 與 ctx_<test_start>_<cfg hash>.parquet，
+    完整參數、test_start、git commit 寫在 Parquet 的 key-value metadata 裡。為什麼要存檔：
+    W6 要用好幾個週次的候選池訓練，而**記憶體裡的東西沒有身分** —— 不同參數算出的池子
+    事後分不出模型是拿哪一份訓練的。預設不存，因為量撈中率一天要跑好幾次。
     """
+    c = {**DEFAULT_CONFIG, **(cfg or {})}
     eval_customers(con, test_start, test_end)
-    repurchase(con, test_start)
-    segment_popular(con, test_start)
-    cooccurrence(con, test_start)
-    als(con, test_start)
+    run_sources(con, test_start, c)
+    customer_context(con, test_start, c)
+    n = assemble(con)
 
-    # 每一源先貼上自己的旗標，再用 GROUP BY 把同一個 (顧客, 商品) 併成一列。
-    # 內層用 UNION ALL 而不是 UNION：反正外層要 GROUP BY，UNION 會多做一次無用的去重。
-    cols = list(SOURCES.values())
-    parts = [
-        "SELECT customer_id, article_id, "
-        + ", ".join(f"{1 if c == flag else 0} AS {c}" for c in cols)
-        + f" FROM {table}"
-        for table, flag in SOURCES.items()
-    ]
-    con.execute(f"""
-        CREATE OR REPLACE TABLE cand AS
-        SELECT customer_id, article_id, {", ".join(f"max({c}) AS {c}" for c in cols)}
-        FROM ({" UNION ALL ".join(parts)})
-        GROUP BY 1, 2
-    """)
     if save:
+        import json
+        js, tag = _config_tag(c)
+        meta = json.dumps({"config": c, "test_start": test_start, "git_commit": _git_commit()})
+        meta_sql = meta.replace("'", "''")
         dataset.CAND_DIR.mkdir(parents=True, exist_ok=True)
-        f = dataset.CAND_DIR / f"cand_{test_start}.parquet"
-        con.execute(f"COPY cand TO '{f}' (FORMAT PARQUET, COMPRESSION ZSTD)")
-
-    return con.execute("SELECT count(*) FROM cand").fetchone()[0]
+        for table, prefix in (("cand", "cand"), ("cust_ctx", "ctx")):
+            f = dataset.CAND_DIR / f"{prefix}_{test_start}_{tag}.parquet"
+            con.execute(f"""
+                COPY {table} TO '{f}'
+                (FORMAT PARQUET, COMPRESSION ZSTD, KV_METADATA {{recall: '{meta_sql}'}})
+            """)
+    return n

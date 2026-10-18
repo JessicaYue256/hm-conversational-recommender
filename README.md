@@ -65,7 +65,9 @@ python main.py build
 | `dataset.py` | 共用資料層：路徑、型別、時間邊界、DuckDB 連線 |
 | `prepare.py` | CSV → Parquet 轉檔 |
 | `evaluate.py` | 評估層：MAP@12 打分、答案卷、召回撈中率、B0 / B1 基準線 |
-| `recall.py` | 第一階段候選召回：回購、分群熱門、共購、ALS 四源 + 候選池組裝 |
+| `recall.py` | 第一階段候選召回：回購、分群熱門、共購、ALS 四源 + 候選池組裝（含各源分數、名次與顧客脈絡表 `cust_ctx`） |
+| `recall_cv.py` | 召回參數的 cross-validation：quality 參數 coordinate descent、budget greedy 分配與 recall–budget 曲線。`python recall_cv.py all` |
+| `recall_checks.py` | 召回的自動檢查：資料洩漏測試（point-in-time）與 ALS 重現性。`python recall_checks.py` |
 | `eda.ipynb` | 資料探索：推導建模共識（附錄 A 統計、缺失值規格、基準線） |
 
 `evaluate.py` 與 `recall.py` 目前只供 import，沒有在 `main.py` 的 `COMMANDS`
@@ -164,5 +166,5 @@ W5 的驗收標準有兩條，**兩條都還沒達成**：
    `model.recommend`）。第一種（以商品隱因子算商品相似度）還沒做。
    已經比較過的是 BM25 加權與 factors 維度，那是同一種用法的消融，不是兩種用法的比較。
 
-保留週的數字封存中，只在 W5 收尾時量一次，所以這裡引的召回數字一律是驗證週。
+保留週是 test set，封存到整個系統（召回 + 排序）完成後才評估一次，所以這裡引的召回數字一律是驗證週。
 
